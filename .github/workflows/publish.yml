@@ -1,0 +1,74 @@
+name: Publish
+
+# The files site (P2P Script Studio's BX-9, its scripts/filesite.md): the speech models and the big example, built by
+# the app's own scripts and published only when the pins or the newest big-example release changed. Every hour, and by
+# hand (a new pin: the app's Deploy waits for this). A scheduled run stops after 60 days with no commit here; the app's
+# daily live check then says the files site is behind.
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+    inputs:
+      ref: { description: "The app's branch to build from", default: main }
+      force: { description: 'Publish even if nothing changed', type: boolean, default: false }
+
+permissions: {}
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write # the attestation
+      attestations: write
+    outputs:
+      changed: ${{ steps.check.outputs.changed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { repository: kiva-mccr/p2p-script-studio, ref: '${{ inputs.ref || ''main'' }}', persist-credentials: false }
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with: { node-version: 22 }
+      - id: check
+        env: { GH_TOKEN: '${{ github.token }}', FORCE: '${{ inputs.force }}' }
+        run: |
+          node --experimental-strip-types --no-warnings scripts/filesite.ts changed >> "$GITHUB_OUTPUT"
+          if [ "$FORCE" = true ]; then echo "changed=true" >> "$GITHUB_OUTPUT"; fi
+      # The models' files, kept between runs: Hugging Face is asked only for a new pin.
+      - if: steps.check.outputs.changed == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { path: .models-cache, key: "models-${{ hashFiles('src/lib/models.lock.json') }}" }
+      - if: steps.check.outputs.changed == 'true'
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: |
+          node --experimental-strip-types --no-warnings scripts/models.ts site
+          node --experimental-strip-types --no-warnings scripts/bigexample/serve.ts site
+          node --experimental-strip-types --no-warnings scripts/filesite.ts state site
+          node --experimental-strip-types --no-warnings scripts/hashes.ts site
+      - if: steps.check.outputs.changed == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with: { subject-path: site/sha256sums.txt }
+      - if: steps.check.outputs.changed == 'true'
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+      - if: steps.check.outputs.changed == 'true'
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with: { path: site }
+  deploy:
+    needs: build
+    if: needs.build.outputs.changed == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      # Rare (a new pin or big example) and large (about 420 MB): GitHub's publishing may take longer than its default
+      # 10 minutes, which the app's own deploy no longer has to wait for.
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        with: { timeout: 1800000 }
